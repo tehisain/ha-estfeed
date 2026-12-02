@@ -11,13 +11,8 @@ dependencies = []
 
 [project.optional-dependencies]
 dev = [
-  "homeassistant",
-  "pytest",
-  "pytest-asyncio",
-  "pytest-cov",
-  "pytest-homeassistant-custom-component",
+  "pytest-homeassistant-custom-component==0.13.205",
   "aioresponses",
-  "freezegun",
   "ruff",
   "mypy",
 ]
