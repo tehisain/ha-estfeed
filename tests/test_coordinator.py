@@ -1819,3 +1819,65 @@ def test_gas_meter_skips_production_stream(hass):
     coordinator.meters = [gas]
     streams = coordinator.streams_for(gas)
     assert [s.kind for s in streams] == [Kind.CONSUMPTION]
+
+
+def test_quarter_hour_resolution_uses_fifteen_minutes_and_migrates_legacy(hass):
+    """Estfeed API expects resolution=fifteen_minutes (#8); legacy 'fifteen_min' migrates."""
+    assert Resolution.QUARTER_HOUR.value == "fifteen_minutes"
+    coord = EstfeedCoordinator(
+        hass=hass,
+        client=MagicMock(),
+        slug="home",
+        options={CONF_RESOLUTION: "fifteen_min"},
+    )
+    assert coord.resolution == Resolution.QUARTER_HOUR
+
+
+@pytest.mark.asyncio
+async def test_latest_seen_reads_real_recorder_timestamps(hass):
+    """_latest_seen_for_stream and statistics writers work end-to-end against
+    Home Assistant's real in-memory recorder (#9, #11, PR #10)."""
+    from homeassistant.components import recorder
+    from homeassistant.helpers import recorder as recorder_helper
+    from homeassistant.setup import async_setup_component
+    from pytest_homeassistant_custom_component.components.recorder.common import (
+        async_wait_recording_done,
+    )
+
+    from custom_components.estfeed.statistics import (
+        StatisticStream,
+        async_write_cost_statistics,
+        async_write_meter_statistics,
+    )
+
+    with patch("homeassistant.components.recorder.ALLOW_IN_MEMORY_DB", True):
+        recorder_helper.async_initialize_recorder(hass)
+        assert await async_setup_component(
+            hass, recorder.DOMAIN, {recorder.DOMAIN: {"db_url": "sqlite://", "commit_interval": 0}}
+        )
+        await hass.async_block_till_done()
+
+    h10 = datetime(2026, 5, 21, 10, tzinfo=UTC)
+    intervals = _hourly(h10, 2, kwh=1.0)
+    stream = StatisticStream(
+        statistic_id="estfeed:home_consumption_001a",
+        name="Home consumption 001A",
+        unit="kWh",
+        kind=Kind.CONSUMPTION,
+    )
+    cstream = CostStream(
+        statistic_id="estfeed:home_cost_001a",
+        name="Home cost 001A",
+        unit="EUR",
+        kind=Kind.CONSUMPTION,
+    )
+    prices = {h10: 0.05, h10 + timedelta(hours=1): 0.06}
+    await async_write_meter_statistics(hass, stream, intervals, prior_sum=0.0)
+    await async_write_cost_statistics(hass, cstream, intervals, prices, lambda p: p, prior_sum=0.0)
+    await async_wait_recording_done(hass)
+
+    coord = EstfeedCoordinator(hass=hass, client=MagicMock(), slug="home", options={})
+    assert await coord._latest_seen_for_stream(stream) == h10 + timedelta(hours=2)
+    seen, prior = await coord._last_stat_for_stream(cstream)
+    assert seen == h10 + timedelta(hours=2)
+    assert prior == pytest.approx(0.11)

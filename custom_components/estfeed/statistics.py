@@ -28,10 +28,11 @@ try:
 except ImportError:
     _MEAN_TYPE_NONE = None
 
-# HA 2026.11 will also require `unit_class` in StatisticMetaData. Older HA
-# versions ignore the key; declaring it now silences the deprecation warning
-# and keeps statistics working past the cutover. Values match the converter
-# UNIT_CLASS attributes in homeassistant.util.unit_conversion.
+# HA 2026.11 requires `unit_class` in StatisticMetaData, while older HA versions
+# (e.g. 2024.12 / 2025.1) reject unknown keys in StatisticsMeta(**metadata) with
+# TypeError. Detect support at import time so both old and new HA versions work.
+_SUPPORTS_UNIT_CLASS: bool = "unit_class" in getattr(StatisticMetaData, "__annotations__", {})
+
 _UNIT_CLASS_BY_UNIT: dict[str, str] = {
     UnitOfEnergy.KILO_WATT_HOUR: "energy",
     UnitOfVolume.CUBIC_METERS: "volume",
@@ -113,8 +114,11 @@ def _build_metadata(
         "name": name,
         "unit_of_measurement": unit,
         "has_sum": True,
-        "unit_class": unit_class,
     }
+    if _SUPPORTS_UNIT_CLASS:
+        # Required from HA 2026.11 (must be present even when None); omitted on
+        # older HA versions where StatisticsMeta rejects unknown keyword args.
+        metadata["unit_class"] = unit_class
     if _MEAN_TYPE_NONE is not None:
         # Required from HA 2026.11; replaces deprecated has_mean.
         metadata["mean_type"] = _MEAN_TYPE_NONE

@@ -151,10 +151,13 @@ async def test_async_write_meter_statistics_calls_external_stats(hass):
         unit="kWh",
         kind=Kind.CONSUMPTION,
     )
-    with patch(
-        "custom_components.estfeed.statistics.async_add_external_statistics",
-        new=Mock(),
-    ) as mock_add:
+    with (
+        patch("custom_components.estfeed.statistics._SUPPORTS_UNIT_CLASS", True),
+        patch(
+            "custom_components.estfeed.statistics.async_add_external_statistics",
+            new=Mock(),
+        ) as mock_add,
+    ):
         result = await async_write_meter_statistics(hass, stream, intervals, prior_sum=0.0)
 
     mock_add.assert_called_once()
@@ -192,15 +195,49 @@ async def test_async_write_meter_statistics_sets_volume_unit_class_for_gas(hass)
         unit="m³",
         kind=Kind.CONSUMPTION,
     )
-    with patch(
-        "custom_components.estfeed.statistics.async_add_external_statistics",
-        new=Mock(),
-    ) as mock_add:
+    with (
+        patch("custom_components.estfeed.statistics._SUPPORTS_UNIT_CLASS", True),
+        patch(
+            "custom_components.estfeed.statistics.async_add_external_statistics",
+            new=Mock(),
+        ) as mock_add,
+    ):
         await async_write_meter_statistics(hass, stream, intervals, prior_sum=0.0)
 
     metadata = mock_add.call_args.args[1]
     assert metadata["unit_of_measurement"] == "m³"
     assert metadata["unit_class"] == "volume"
+
+
+@pytest.mark.asyncio
+async def test_async_write_meter_statistics_omits_unit_class_on_older_ha(hass):
+    """On HA 2024.12 / 2025.1, StatisticsMeta rejects unknown unit_class kwarg."""
+    intervals = [
+        AccountingInterval(
+            period_start=datetime(2026, 4, 27, 0, tzinfo=UTC),
+            consumption_kwh=1.0,
+            production_kwh=None,
+            consumption_m3=None,
+            production_m3=None,
+        )
+    ]
+    stream = StatisticStream(
+        statistic_id="estfeed:home_consumption_089n",
+        name="Home consumption",
+        unit="kWh",
+        kind=Kind.CONSUMPTION,
+    )
+    with (
+        patch("custom_components.estfeed.statistics._SUPPORTS_UNIT_CLASS", False),
+        patch(
+            "custom_components.estfeed.statistics.async_add_external_statistics",
+            new=Mock(),
+        ) as mock_add,
+    ):
+        await async_write_meter_statistics(hass, stream, intervals, prior_sum=0.0)
+
+    metadata = mock_add.call_args.args[1]
+    assert "unit_class" not in metadata
 
 
 @pytest.mark.asyncio
@@ -282,10 +319,13 @@ async def test_async_write_cost_statistics_writes_eur_metadata(hass):
         unit="EUR",
         kind=Kind.CONSUMPTION,
     )
-    with patch(
-        "custom_components.estfeed.statistics.async_add_external_statistics",
-        new=Mock(),
-    ) as mock_add:
+    with (
+        patch("custom_components.estfeed.statistics._SUPPORTS_UNIT_CLASS", True),
+        patch(
+            "custom_components.estfeed.statistics.async_add_external_statistics",
+            new=Mock(),
+        ) as mock_add,
+    ):
         result = await async_write_cost_statistics(
             hass, stream, intervals, prices, _flat_tariff(), prior_sum=0.0
         )
@@ -351,10 +391,13 @@ async def test_async_write_cost_statistics_from_hourly_prices_stored_energy(hass
         unit="EUR",
         kind=Kind.CONSUMPTION,
     )
-    with patch(
-        "custom_components.estfeed.statistics.async_add_external_statistics",
-        new=Mock(),
-    ) as mock_add:
+    with (
+        patch("custom_components.estfeed.statistics._SUPPORTS_UNIT_CLASS", True),
+        patch(
+            "custom_components.estfeed.statistics.async_add_external_statistics",
+            new=Mock(),
+        ) as mock_add,
+    ):
         result = await async_write_cost_statistics_from_hourly(
             hass, stream, hourly, prices, _flat_tariff(), prior_sum=0.0
         )

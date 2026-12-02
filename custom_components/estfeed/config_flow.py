@@ -159,11 +159,14 @@ class EstfeedOptionsFlow(OptionsFlow):
             return self.async_create_entry(title="", data=user_input)
 
         current = self.config_entry.options
+        current_res = current.get(CONF_RESOLUTION, Resolution.HOUR.value)
+        if current_res == "fifteen_min":
+            current_res = Resolution.QUARTER_HOUR.value
         schema = vol.Schema(
             {
                 vol.Required(
                     CONF_RESOLUTION,
-                    default=current.get(CONF_RESOLUTION, Resolution.HOUR.value),
+                    default=current_res,
                 ): vol.In([Resolution.HOUR.value, Resolution.QUARTER_HOUR.value]),
                 vol.Required(
                     CONF_BACKFILL_MONTHS,

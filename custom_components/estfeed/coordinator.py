@@ -221,7 +221,12 @@ class EstfeedCoordinator(DataUpdateCoordinator[None]):
 
     @property
     def resolution(self) -> Resolution:
-        return Resolution(self.options.get(CONF_RESOLUTION, Resolution.HOUR.value))
+        raw = self.options.get(CONF_RESOLUTION, Resolution.HOUR.value)
+        if raw == "fifteen_min":
+            # Backwards-compatibility with options saved before #8 fixed the
+            # Estfeed API enum value to "fifteen_minutes".
+            return Resolution.QUARTER_HOUR
+        return Resolution(raw)
 
     @property
     def backfill_months(self) -> int:
