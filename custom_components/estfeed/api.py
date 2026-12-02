@@ -28,6 +28,15 @@ from .const import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+_MAX_ERROR_PAYLOAD_CHARS = 500
+
+
+def _truncate_payload(payload: Any) -> str:
+    """Bound raw error payload strings so huge HTML pages don't bloat logs."""
+    text = str(payload)
+    if len(text) > _MAX_ERROR_PAYLOAD_CHARS:
+        return text[:_MAX_ERROR_PAYLOAD_CHARS] + "..."
+    return text
 
 
 def _parse_iso(s: str) -> datetime:
@@ -161,31 +170,54 @@ class EstfeedClient:
         self._token_expires_at: float = 0.0  # monotonic
         self._token_lock = asyncio.Lock()
         self._rate_lock = asyncio.Lock()
-        self._last_request_at: float = 0.0
+        self._last_request_at: float | None = None
         self.recent_requests: deque[dict[str, Any]] = deque(maxlen=RECENT_REQUESTS_BUFFER_SIZE)
+
+    async def _invalidate_token(self) -> None:
+        """Clear any cached bearer token so the next request fetches a fresh one."""
+        async with self._token_lock:
+            self._token = None
+            self._token_expires_at = 0.0
 
     async def _ensure_token(self) -> str:
         """Return a valid bearer token, fetching/refreshing as needed."""
+        token, _ = await self._ensure_token_with_origin()
+        return token
+
+    async def _ensure_token_with_origin(self) -> tuple[str, bool]:
+        """Return ``(token, was_cached)``."""
         async with self._token_lock:
             now = time.monotonic()
             if self._token and now < self._token_expires_at - TOKEN_REFRESH_MARGIN_SECONDS:
-                return self._token
+                return self._token, True
             self._token, self._token_expires_at = await self._fetch_token(now)
-            return self._token
+            return self._token, False
 
     async def _request(
         self,
         method: str,
         path: str,
         params: dict[str, Any] | None = None,
-    ) -> Any:
-        token = await self._ensure_token()
+    ) -> tuple[int, Any]:
+        status, payload, _ = await self._request_with_origin(method, path, params=params)
+        return status, payload
+
+    async def _request_with_origin(
+        self,
+        method: str,
+        path: str,
+        params: dict[str, Any] | None = None,
+    ) -> tuple[int, Any, bool]:
         async with self._rate_lock:
-            now = time.monotonic()
-            elapsed = now - self._last_request_at
-            wait = RATE_LIMIT_SECONDS - elapsed
-            if wait > 0:
-                await asyncio.sleep(wait)
+            if self._last_request_at is not None:
+                now = time.monotonic()
+                elapsed = now - self._last_request_at
+                wait = RATE_LIMIT_SECONDS - elapsed
+                if wait > 0:
+                    await asyncio.sleep(wait)
+            # Acquire token AFTER waiting on the rate limiter so queued callers
+            # never send a token that expired while waiting for the lock.
+            token, used_cached = await self._ensure_token_with_origin()
             url = f"{API_BASE_URL}{path}"
             started = time.monotonic()
             try:
@@ -214,7 +246,7 @@ class EstfeedClient:
                         # status-based error mapping in _request_json still
                         # produces a typed Estfeed exception.
                         payload = body.decode(errors="replace")
-                    return resp.status, payload
+                    return resp.status, payload, used_cached
             finally:
                 self._last_request_at = time.monotonic()
 
@@ -224,20 +256,30 @@ class EstfeedClient:
         path: str,
         params: dict[str, Any] | None = None,
     ) -> Any:
-        try:
-            status, payload = await self._request(method, path, params=params)
-        except TimeoutError as err:
-            raise EstfeedTimeoutError(str(err)) from err
-        except aiohttp.ClientError as err:
-            raise EstfeedConnectionError(str(err)) from err
+        for attempt in range(2):
+            try:
+                status, payload, used_cached = await self._request_with_origin(
+                    method, path, params=params
+                )
+            except TimeoutError as err:
+                raise EstfeedTimeoutError(str(err)) from err
+            except aiohttp.ClientError as err:
+                raise EstfeedConnectionError(str(err)) from err
 
-        if status == 200:
-            return payload
-        if status in (401, 403):
-            raise EstfeedAuthError(f"{status}: {payload}")
-        if status == 429:
-            raise EstfeedRateLimitError(f"{status}: {payload}")
-        raise EstfeedAPIError(f"{status}: {payload}")
+            if status == 200:
+                return payload
+            if status == 401 and used_cached and attempt == 0:
+                # Cached token may have been invalidated server-side before
+                # local expiry; clear cache and retry once with a fresh token.
+                await self._invalidate_token()
+                continue
+            if status in (401, 403):
+                await self._invalidate_token()
+                raise EstfeedAuthError(f"{status}: {_truncate_payload(payload)}")
+            if status == 429:
+                raise EstfeedRateLimitError(f"{status}: {_truncate_payload(payload)}")
+            raise EstfeedAPIError(f"{status}: {_truncate_payload(payload)}")
+        raise EstfeedAPIError("Request failed")  # pragma: no cover
 
     async def list_metering_points(
         self,
@@ -253,10 +295,24 @@ class EstfeedClient:
         )
         if not isinstance(payload, list):
             raise EstfeedAPIError("Invalid metering-point response")
-        try:
-            return [MeteringPoint.from_dict(item) for item in payload]
-        except (KeyError, TypeError, ValueError, AttributeError) as err:
-            raise EstfeedAPIError("Invalid metering-point response") from err
+        valid_commodities = {c.value for c in CommodityType}
+        points: list[MeteringPoint] = []
+        for item in payload:
+            if not isinstance(item, dict):
+                raise EstfeedAPIError("Invalid metering-point response")
+            commodity = item.get("commodityType")
+            if isinstance(commodity, str) and commodity not in valid_commodities:
+                _LOGGER.warning(
+                    "Skipping metering point %s with unsupported commodityType=%r",
+                    item.get("eic"),
+                    commodity,
+                )
+                continue
+            try:
+                points.append(MeteringPoint.from_dict(item))
+            except (KeyError, TypeError, ValueError, AttributeError) as err:
+                raise EstfeedAPIError("Invalid metering-point response") from err
+        return points
 
     async def get_metering_data(
         self,

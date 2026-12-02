@@ -20,7 +20,11 @@ async def async_get_config_entry_diagnostics(
     hass: HomeAssistant, entry: ConfigEntry
 ) -> dict[str, Any]:
     """Return diagnostics for a config entry."""
-    coordinator: EstfeedCoordinator = hass.data[DOMAIN][entry.entry_id]
+    coordinator: EstfeedCoordinator = (
+        entry.runtime_data
+        if getattr(entry, "runtime_data", None) is not None
+        else hass.data[DOMAIN][entry.entry_id]
+    )
     # Sample the cached NPS prices for the last 36 hours (top-of-hour UTC).
     # When cost statistics look wrong, comparing these values against
     # https://dashboard.elering.ee/api/nps/price quarter prices pinpoints

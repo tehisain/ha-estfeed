@@ -126,7 +126,7 @@ async def test_coordinator_uses_latest_seen_as_start(hass, freezer):
 
     last_seen_ts = datetime(2026, 4, 28, 23, tzinfo=UTC).timestamp()
     fake_last_stats = {
-        "estfeed:home_consumption_089n": [{"end": last_seen_ts * 1000}],  # ms
+        "estfeed:home_consumption_089n": [{"end": last_seen_ts}],  # epoch seconds (HA recorder)
     }
 
     with (
@@ -1173,8 +1173,11 @@ def test_build_tariff_applies_configured_vat_and_margin(hass):
 def test_build_tariff_uses_defaults_when_options_missing(hass):
     coord = EstfeedCoordinator(hass=hass, client=MagicMock(), slug="home", options={})
     tariff = coord._build_tariff()
-    # Default VAT=22.0, margin=0.0 -> 0.05 * 1.22 = 0.061
-    assert tariff(0.05) == pytest.approx(0.061)
+    # Default consumption VAT=24.0, margin=0.0 -> 0.05 * 1.24 = 0.062
+    assert tariff(0.05) == pytest.approx(0.062)
+    # Default production VAT=0.0, margin=0.0 -> 0.05
+    prod_tariff = coord._build_tariff(Kind.PRODUCTION)
+    assert prod_tariff(0.05) == pytest.approx(0.05)
 
 
 def test_last_nps_error_starts_none(hass):
@@ -1472,7 +1475,7 @@ async def test_sum_before_window_subtracts_change_over_window(hass):
     }
 
     def _fake_during_period(hass, start, end, ids, period, units, types):  # noqa: ARG001
-        assert types == {"change"}
+        assert types == {"sum", "change"}
         return during
 
     with (
@@ -1629,3 +1632,190 @@ async def test_quarter_hour_updates_preserve_all_quarters_across_ticks(hass):
             force_start=False,
         )
     assert [row["sum"] for row in published[consumption_id]] == [4.0, 8.0, 12.0]
+
+
+@pytest.mark.asyncio
+async def test_frozen_sum_not_double_counted_on_repeated_backfill(hass, freezer):
+    """Aged-out intervals folded into frozen_sum must not be double-counted when
+    a backfill or cache warmup re-supplies those same historical timestamps (#14)."""
+    freezer.move_to("2026-07-15 12:00:00+00:00")
+    meter = _make_meter()
+    coordinator = EstfeedCoordinator(
+        hass=hass,
+        client=MagicMock(),
+        slug="home",
+        options={CONF_RESOLUTION: Resolution.HOUR.value},
+    )
+    coordinator.meters = [meter]
+    reset_at = datetime(2026, 5, 1, 0, tzinfo=UTC)
+    coordinator.baselines[(meter.eic, Kind.CONSUMPTION)] = CumulativeBaseline(reset_at=reset_at)
+
+    # Intervals older than 62 days (May 1) + recent intervals (July 14)
+    old_intervals = _hourly(datetime(2026, 5, 1, 0, tzinfo=UTC), 4, kwh=1.0)
+    recent_intervals = _hourly(datetime(2026, 7, 14, 0, tzinfo=UTC), 3, kwh=2.0)
+
+    coordinator._update_cache(meter.eic, Kind.CONSUMPTION, old_intervals + recent_intervals)
+    first_total = coordinator.cumulative_since_reset(meter.eic, Kind.CONSUMPTION)
+    assert first_total == pytest.approx(4.0 + 6.0)
+    assert coordinator.baselines[(meter.eic, Kind.CONSUMPTION)].frozen_sum == pytest.approx(4.0)
+
+    # Re-applying the same backfill intervals must NOT double-add the aged-out 4.0 kWh.
+    coordinator._update_cache(meter.eic, Kind.CONSUMPTION, old_intervals + recent_intervals)
+    second_total = coordinator.cumulative_since_reset(meter.eic, Kind.CONSUMPTION)
+    assert second_total == pytest.approx(10.0)
+    assert coordinator.baselines[(meter.eic, Kind.CONSUMPTION)].frozen_sum == pytest.approx(4.0)
+
+
+@pytest.mark.asyncio
+async def test_coordinator_defer_first_refresh_skips_once(hass):
+    """Fresh install sets _defer_first_refresh so first_refresh skips redundant
+    30-day write before background initial_backfill runs (#15)."""
+    client = MagicMock()
+    client.get_metering_data = AsyncMock(return_value=[])
+    coordinator = EstfeedCoordinator(
+        hass=hass,
+        client=client,
+        slug="home",
+        options={CONF_RESOLUTION: Resolution.HOUR.value},
+    )
+    coordinator.meters = [_make_meter()]
+    coordinator._defer_first_refresh = True
+
+    await coordinator._async_update_data()
+    client.get_metering_data.assert_not_awaited()
+    assert coordinator._defer_first_refresh is False
+
+
+@pytest.mark.asyncio
+async def test_sum_before_window_uses_first_row_sum_minus_change(hass):
+    """When statistics_during_period returns both sum and change, _sum_before_window
+    derives the exact anchor in a single query without float drift (#19)."""
+    coordinator = EstfeedCoordinator(hass=hass, client=MagicMock(), slug="home", options={})
+    during = {
+        "estfeed:home_consumption_089n": [
+            {"start": 100.0, "sum": 52.5, "change": 2.5},
+            {"start": 200.0, "sum": 55.0, "change": 2.5},
+        ]
+    }
+    mock_last = MagicMock()
+    with (
+        patch(
+            "custom_components.estfeed.coordinator.get_instance",
+            return_value=_fake_recorder(),
+        ),
+        patch("custom_components.estfeed.coordinator.get_last_statistics", new=mock_last),
+        patch(
+            "custom_components.estfeed.coordinator.statistics_during_period",
+            new=MagicMock(return_value=during),
+        ),
+    ):
+        result = await coordinator._sum_before_window(
+            "estfeed:home_consumption_089n",
+            datetime(2026, 1, 1, tzinfo=UTC),
+            datetime(2026, 6, 1, tzinfo=UTC),
+        )
+    assert result == pytest.approx(50.0)
+    mock_last.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_incomplete_quarter_hour_not_published_to_recorder(hass):
+    """With QUARTER_HOUR resolution, a partial hour with only 2 of 4 quarters
+    must not be published to recorder stats (#17)."""
+    meter = _make_meter()
+    start = datetime(2026, 5, 2, 10, tzinfo=UTC)
+    intervals = [
+        # Complete hour 10:00 (all 4 quarters)
+        *[
+            AccountingInterval(
+                period_start=start + timedelta(minutes=15 * q),
+                consumption_kwh=0.25,
+                production_kwh=None,
+                consumption_m3=None,
+                production_m3=None,
+            )
+            for q in range(4)
+        ],
+        # Partial hour 11:00 (only :00 and :15)
+        *[
+            AccountingInterval(
+                period_start=start + timedelta(hours=1, minutes=15 * q),
+                consumption_kwh=0.5,
+                production_kwh=None,
+                consumption_m3=None,
+                production_m3=None,
+            )
+            for q in range(2)
+        ],
+    ]
+    client = MagicMock()
+    client.get_metering_data = AsyncMock(return_value=[MeterData(meter.eic, intervals)])
+    coordinator = EstfeedCoordinator(
+        hass=hass,
+        client=client,
+        slug="home",
+        options={CONF_RESOLUTION: Resolution.QUARTER_HOUR.value},
+    )
+    coordinator.meters = [meter]
+    written: list[list[AccountingInterval]] = []
+
+    async def _capture(_hass, stream, data, prior_sum):
+        if stream.kind == Kind.CONSUMPTION:
+            written.append(data)
+        return prior_sum
+
+    with (
+        patch.object(coordinator, "_latest_seen_for_stream", new=AsyncMock(return_value=None)),
+        patch.object(coordinator, "_prior_sum_for_stream", new=AsyncMock(return_value=0.0)),
+        patch(
+            "custom_components.estfeed.coordinator.async_write_meter_statistics",
+            side_effect=_capture,
+        ),
+    ):
+        await coordinator._fetch_window(
+            start, start + timedelta(hours=2), write_stats=True, force_start=False
+        )
+
+    assert len(written) == 1
+    assert len(written[0]) == 4
+    assert all(i.period_start.hour == 10 for i in written[0])
+
+
+@pytest.mark.asyncio
+async def test_fetch_window_batches_multiple_meters_into_one_api_call(hass):
+    """Up to MAX_EICS_PER_REQUEST meters are fetched in a single API call (#24)."""
+    m1 = _make_meter("38ZEE-00720089-N")
+    m2 = _make_meter("38ZEE-00720099-X")
+    start = datetime(2026, 5, 2, 10, tzinfo=UTC)
+    client = MagicMock()
+    client.get_metering_data = AsyncMock(
+        return_value=[
+            MeterData(m1.eic, _hourly(start, 2, kwh=1.0)),
+            MeterData(m2.eic, _hourly(start, 2, kwh=2.0)),
+        ]
+    )
+    coordinator = EstfeedCoordinator(
+        hass=hass,
+        client=client,
+        slug="home",
+        options={CONF_RESOLUTION: Resolution.HOUR.value},
+    )
+    coordinator.meters = [m1, m2]
+    await coordinator._fetch_window(
+        start, start + timedelta(hours=2), write_stats=False, force_start=True
+    )
+    client.get_metering_data.assert_awaited_once()
+    assert client.get_metering_data.call_args.kwargs["eics"] == [m1.eic, m2.eic]
+
+
+def test_gas_meter_skips_production_stream(hass):
+    """NATURAL_GAS meters only expose Kind.CONSUMPTION (#28)."""
+    gas = MeteringPoint(
+        eic="38ZEE-00001111-G",
+        commodity_type=CommodityType.NATURAL_GAS,
+        periods=[Period(start=datetime(2020, 1, 1, tzinfo=UTC), end=None)],
+    )
+    coordinator = EstfeedCoordinator(hass=hass, client=MagicMock(), slug="home", options={})
+    coordinator.meters = [gas]
+    streams = coordinator.streams_for(gas)
+    assert [s.kind for s in streams] == [Kind.CONSUMPTION]

@@ -21,11 +21,15 @@ MIN_BACKFILL_MONTHS: Final = 1
 
 CONF_VAT_PERCENT: Final = "vat_percent"
 CONF_MARGIN_EUR_PER_KWH: Final = "margin_eur_per_kwh"
-DEFAULT_VAT_PERCENT: Final = 22.0
+CONF_PRODUCTION_VAT_PERCENT: Final = "production_vat_percent"
+CONF_PRODUCTION_MARGIN_EUR_PER_KWH: Final = "production_margin_eur_per_kwh"
+DEFAULT_VAT_PERCENT: Final = 24.0
 DEFAULT_MARGIN_EUR_PER_KWH: Final = 0.0
+DEFAULT_PRODUCTION_VAT_PERCENT: Final = 0.0
+DEFAULT_PRODUCTION_MARGIN_EUR_PER_KWH: Final = 0.0
 
 UPDATE_INTERVAL: Final = timedelta(hours=1)
-ROLLING_CACHE_DAYS: Final = 62
+ROLLING_CACHE_DAYS: Final = 64
 DATA_FRESH_THRESHOLD: Final = timedelta(hours=30)
 
 API_BASE_URL: Final = "https://estfeed.elering.ee"

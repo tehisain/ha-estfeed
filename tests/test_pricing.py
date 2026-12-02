@@ -237,3 +237,32 @@ def test_compute_cost_rows_delegates_to_hourly_builder():
         prior_sum=0.0,
     )
     assert via_intervals == via_hourly
+
+
+def test_compute_cost_rows_uses_exact_quarter_hour_prices():
+    """With quarter_prices, each 15-min slot is priced at its own spot price (#31)."""
+    intervals = [
+        _interval(10, 0, consumption=1.0),  # expensive slot: 0.20 €/kWh
+        _interval(10, 15, consumption=0.0),
+        _interval(10, 30, consumption=0.0),
+        _interval(10, 45, consumption=0.0),
+    ]
+    hourly_prices = {datetime(2026, 5, 21, 10, tzinfo=UTC): 0.05}  # mean of [0.20, 0, 0, 0]
+    quarter_prices = {
+        datetime(2026, 5, 21, 10, 0, tzinfo=UTC): 0.20,
+        datetime(2026, 5, 21, 10, 15, tzinfo=UTC): 0.0,
+        datetime(2026, 5, 21, 10, 30, tzinfo=UTC): 0.0,
+        datetime(2026, 5, 21, 10, 45, tzinfo=UTC): 0.0,
+    }
+    tariff = make_tariff(0.0, 0.0)
+    rows = compute_cost_rows(
+        intervals,
+        Kind.CONSUMPTION,
+        hourly_prices,
+        tariff,
+        prior_sum=0.0,
+        quarter_prices=quarter_prices,
+    )
+    assert len(rows) == 1
+    # Exact 15-min cost is 1.0 * 0.20 = 0.20 €, NOT 1.0 * 0.05 = 0.05 €.
+    assert rows[0]["sum"] == pytest.approx(0.20)

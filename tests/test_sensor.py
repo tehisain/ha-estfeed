@@ -15,9 +15,11 @@ from custom_components.estfeed.const import CommodityType, Kind
 from custom_components.estfeed.coordinator import CumulativeBaseline
 from custom_components.estfeed.sensor import (
     CumulativeSinceResetSensor,
+    LaggingCostSensor,
     LaggingPeriod,
     LaggingSensor,
     LatestIntervalSensor,
+    sum_cost_for_period,
     sum_for_period,
     window_for_period,
 )
@@ -233,3 +235,89 @@ def test_latest_interval_sensor_returns_max_period_start():
 
     sensor = LatestIntervalSensor(coordinator=coordinator, meter=_meter())
     assert sensor.native_value == datetime(2026, 4, 28, 2, tzinfo=UTC)
+
+
+def test_latest_interval_sensor_ignores_none_placeholder_intervals():
+    """Unsettled None-valued placeholder intervals must not advance latest_interval (#18)."""
+    coordinator = MagicMock()
+    coordinator.cache = {
+        ("38ZEE-00720089-N", Kind.CONSUMPTION): [
+            _ival(datetime(2026, 4, 28, 1, tzinfo=UTC), 1.0),
+            AccountingInterval(
+                period_start=datetime(2026, 4, 28, 2, tzinfo=UTC),
+                consumption_kwh=None,
+                production_kwh=None,
+                consumption_m3=None,
+                production_m3=None,
+            ),
+        ]
+    }
+    coordinator.slug = "home"
+    sensor = LatestIntervalSensor(coordinator=coordinator, meter=_meter())
+    assert sensor.native_value == datetime(2026, 4, 28, 1, tzinfo=UTC)
+
+
+def test_sensors_unavailable_before_cache_warmed():
+    """Post-restart sensors stay unavailable until cache_warmed is True (#16)."""
+    coordinator = MagicMock()
+    coordinator.cache_warmed = False
+    coordinator.cache = {
+        ("38ZEE-00720089-N", Kind.CONSUMPTION): [_ival(datetime(2026, 4, 28, 1, tzinfo=UTC), 1.0)]
+    }
+    coordinator.baselines = {
+        ("38ZEE-00720089-N", Kind.CONSUMPTION): CumulativeBaseline(
+            reset_at=datetime(2026, 4, 1, tzinfo=UTC)
+        )
+    }
+    coordinator.slug = "home"
+
+    lagging = LaggingSensor(coordinator, _meter(), Kind.CONSUMPTION, LaggingPeriod.YESTERDAY, False)
+    cumulative = CumulativeSinceResetSensor(coordinator, _meter(), Kind.CONSUMPTION)
+    assert lagging.available is False
+    assert cumulative.available is False
+
+
+def test_lagging_cost_sensor_computes_eur_total():
+    """LaggingCostSensor computes EUR cost for electricity meters (#33)."""
+    from freezegun import freeze_time
+
+    coordinator = MagicMock()
+    coordinator.cache_warmed = True
+    coordinator.nps_cache_size = 24
+    coordinator.cache = {
+        ("38ZEE-00720089-N", Kind.CONSUMPTION): [
+            _ival(datetime(2026, 4, 28, h, tzinfo=UTC), 1.0) for h in range(24)
+        ]
+    }
+    coordinator.hass.config.time_zone = "UTC"
+    coordinator.slug = "home"
+    coordinator.cached_nps_price.return_value = 0.10
+    coordinator.tariff_for.return_value = lambda spot: spot * 1.24
+
+    sensor = LaggingCostSensor(coordinator, _meter(), Kind.CONSUMPTION, LaggingPeriod.YESTERDAY)
+    assert sensor.unique_id == "estfeed_home_cost_yesterday_089n"
+    assert sensor.device_class == SensorDeviceClass.MONETARY
+    assert sensor.native_unit_of_measurement == "EUR"
+    assert sensor.available is True
+    with freeze_time("2026-04-29T12:00:00Z"):
+        # 24 kWh * 0.10 * 1.24 = 2.976 → rounded to 2.98 EUR
+        assert sensor.native_value == pytest.approx(2.98)
+
+
+def test_sum_cost_for_period_skips_unpriced_intervals():
+    intervals = [
+        _ival(datetime(2026, 4, 28, 10, tzinfo=UTC), 2.0),
+        _ival(datetime(2026, 4, 28, 11, tzinfo=UTC), 3.0),
+    ]
+    prices = {datetime(2026, 4, 28, 10, tzinfo=UTC): 0.05}
+    now = datetime(2026, 4, 29, 12, tzinfo=UTC)
+    total = sum_cost_for_period(
+        intervals,
+        Kind.CONSUMPTION,
+        LaggingPeriod.YESTERDAY,
+        now=now,
+        tz=ZoneInfo("UTC"),
+        price_lookup=prices.get,
+        tariff=lambda p: p,
+    )
+    assert total == pytest.approx(0.10)

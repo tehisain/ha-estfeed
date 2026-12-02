@@ -270,3 +270,26 @@ async def test_price_cache_excludes_rows_outside_requested_range(session):
         client = EleringNpsClient(session)
         assert await client.async_get_prices(start, end) == {start: 0.05}
     assert client.cache_snapshot([end]) == {end.isoformat(): None}
+
+
+@pytest.mark.asyncio
+async def test_nps_requests_only_ee_field_and_fetches_contiguous_gaps(session):
+    """NPS requests pass fields=ee and fetch disjoint missing spans separately (#25)."""
+    base = datetime(2026, 5, 1, 0, tzinfo=UTC)
+    client = EleringNpsClient(session)
+    # Pre-populate hours 1..48 in cache; hours 0 and 49 are missing.
+    for h in range(1, 49):
+        client._cache[base + timedelta(hours=h)] = 0.05
+
+    with aioresponses() as mocked:
+        mocked.get(NPS_URL_RE, payload=_stub_response({base: 40.0}))
+        mocked.get(NPS_URL_RE, payload=_stub_response({base + timedelta(hours=49): 60.0}))
+        prices = await client.async_get_prices(base, base + timedelta(hours=50))
+
+    assert len(prices) == 50
+    assert prices[base] == pytest.approx(0.04)
+    assert prices[base + timedelta(hours=49)] == pytest.approx(0.06)
+    reqs = [call for calls in mocked.requests.values() for call in calls]
+    assert len(reqs) == 2
+    for req in reqs:
+        assert req.kwargs["params"]["fields"] == "ee"

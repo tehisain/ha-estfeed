@@ -24,7 +24,8 @@
       "slug_in_use": "Another Estfeed entry already uses this friendly name"
     },
     "abort": {
-      "already_configured": "This API key is already configured"
+      "already_configured": "This API key is already configured",
+      "reauth_successful": "Re-authentication was successful"
     }
   },
   "options": {
@@ -34,8 +35,10 @@
         "data": {
           "resolution": "Data resolution",
           "backfill_months": "Backfill window (months)",
-          "vat_percent": "VAT percentage (%)",
-          "margin_eur_per_kwh": "Margin (EUR/kWh, can be negative)"
+          "vat_percent": "Consumption VAT percentage (%)",
+          "margin_eur_per_kwh": "Consumption margin incl. VAT (EUR/kWh, can be negative)",
+          "production_vat_percent": "Production/export VAT percentage (%)",
+          "production_margin_eur_per_kwh": "Production/export margin (EUR/kWh, can be negative)"
         }
       }
     }
@@ -52,6 +55,14 @@
       "production_previous_month": { "name": "Production previous month" },
       "consumption_cumulative": { "name": "Cumulative consumption" },
       "production_cumulative": { "name": "Cumulative production" },
+      "cost_today": { "name": "Cost today" },
+      "cost_yesterday": { "name": "Cost yesterday" },
+      "cost_month_to_date": { "name": "Cost month-to-date" },
+      "cost_previous_month": { "name": "Cost previous month" },
+      "compensation_today": { "name": "Compensation today" },
+      "compensation_yesterday": { "name": "Compensation yesterday" },
+      "compensation_month_to_date": { "name": "Compensation month-to-date" },
+      "compensation_previous_month": { "name": "Compensation previous month" },
       "latest_interval": { "name": "Latest interval" }
     },
     "binary_sensor": {

@@ -69,3 +69,134 @@ async def test_setup_rejected_credentials_trigger_auth_failure(hass):
         pytest.raises(ConfigEntryAuthFailed),
     ):
         await async_setup_entry(hass, entry)
+
+
+async def test_setup_consume_only_meter_does_not_trigger_cost_rebuild_on_restart(hass):
+    """Consume-only meters have no production energy rows, so missing
+    compensation cost stats must NOT trigger async_rebuild_cost on restart (#13)."""
+    from custom_components.estfeed.api import MeteringPoint, Period
+    from custom_components.estfeed.const import CONF_FRIENDLY_NAME, CommodityType
+
+    meter = MeteringPoint(
+        eic="38ZEE-00720089-N",
+        commodity_type=CommodityType.ELECTRICITY,
+        periods=[Period(start=datetime(2020, 1, 1, tzinfo=UTC), end=None)],
+    )
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={
+            CONF_CLIENT_ID: "cid",
+            CONF_CLIENT_SECRET: "secret",
+            CONF_FRIENDLY_NAME: "Home",
+        },
+        unique_id="cid",
+    )
+    entry.add_to_hass(hass)
+
+    def _fake_last_stats(_hass, _n, stat_id, _conv, _types):
+        # Consumption and cost exist; production and compensation do not.
+        if stat_id in ("estfeed:home_consumption_089n", "estfeed:home_cost_089n"):
+            return {stat_id: [{"sum": 100.0}]}
+        return {}
+
+    fake_recorder = MagicMock()
+
+    async def _exec(func, *args, **kwargs):
+        return func(*args, **kwargs)
+
+    fake_recorder.async_add_executor_job = _exec
+
+    with (
+        patch(
+            "custom_components.estfeed.EstfeedClient.list_metering_points",
+            new=AsyncMock(return_value=[meter]),
+        ),
+        patch("custom_components.estfeed.get_instance", return_value=fake_recorder),
+        patch("custom_components.estfeed.get_last_statistics", side_effect=_fake_last_stats),
+        patch(
+            "custom_components.estfeed.EstfeedCoordinator.async_config_entry_first_refresh",
+            new=AsyncMock(),
+        ),
+        patch(
+            "custom_components.estfeed.EstfeedCoordinator.async_warm_cache",
+            new=AsyncMock(),
+        ),
+        patch(
+            "custom_components.estfeed.EstfeedCoordinator.async_rebuild_cost",
+            new=AsyncMock(),
+        ) as mock_rebuild,
+        patch.object(
+            hass.config_entries, "async_forward_entry_setups", new=AsyncMock(return_value=True)
+        ),
+    ):
+        assert await async_setup_entry(hass, entry)
+        await hass.async_block_till_done()
+
+    mock_rebuild.assert_not_awaited()
+
+
+async def test_setup_newly_added_meter_gets_targeted_backfill(hass):
+    """Adding a second meter later should backfill only the new meter (#13)."""
+    from custom_components.estfeed.api import MeteringPoint, Period
+    from custom_components.estfeed.const import CONF_FRIENDLY_NAME, CommodityType
+
+    m1 = MeteringPoint(
+        eic="38ZEE-00720089-N",
+        commodity_type=CommodityType.ELECTRICITY,
+        periods=[Period(start=datetime(2020, 1, 1, tzinfo=UTC), end=None)],
+    )
+    m2 = MeteringPoint(
+        eic="38ZEE-00720099-X",
+        commodity_type=CommodityType.ELECTRICITY,
+        periods=[Period(start=datetime(2020, 1, 1, tzinfo=UTC), end=None)],
+    )
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={
+            CONF_CLIENT_ID: "cid",
+            CONF_CLIENT_SECRET: "secret",
+            CONF_FRIENDLY_NAME: "Home",
+        },
+        unique_id="cid",
+    )
+    entry.add_to_hass(hass)
+
+    def _fake_last_stats(_hass, _n, stat_id, _conv, _types):
+        if stat_id in ("estfeed:home_consumption_089n", "estfeed:home_cost_089n"):
+            return {stat_id: [{"sum": 100.0}]}
+        return {}
+
+    fake_recorder = MagicMock()
+
+    async def _exec(func, *args, **kwargs):
+        return func(*args, **kwargs)
+
+    fake_recorder.async_add_executor_job = _exec
+
+    with (
+        patch(
+            "custom_components.estfeed.EstfeedClient.list_metering_points",
+            new=AsyncMock(return_value=[m1, m2]),
+        ),
+        patch("custom_components.estfeed.get_instance", return_value=fake_recorder),
+        patch("custom_components.estfeed.get_last_statistics", side_effect=_fake_last_stats),
+        patch(
+            "custom_components.estfeed.EstfeedCoordinator.async_config_entry_first_refresh",
+            new=AsyncMock(),
+        ),
+        patch(
+            "custom_components.estfeed.EstfeedCoordinator.async_warm_cache",
+            new=AsyncMock(),
+        ),
+        patch(
+            "custom_components.estfeed.EstfeedCoordinator.async_initial_backfill",
+            new=AsyncMock(),
+        ) as mock_backfill,
+        patch.object(
+            hass.config_entries, "async_forward_entry_setups", new=AsyncMock(return_value=True)
+        ),
+    ):
+        assert await async_setup_entry(hass, entry)
+        await hass.async_block_till_done()
+
+    mock_backfill.assert_awaited_once_with(meters=[m2])

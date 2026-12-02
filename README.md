@@ -31,15 +31,15 @@ Select these external statistics in the Energy dashboard's grid settings. `<name
 
 For costs, choose **Use an entity tracking the total costs** and select the matching statistic. For gas, select the consumption statistic under **Gas consumption**. Gas uses m³ and has no derived costs.
 
-Electricity costs and production compensation use the EE Nord Pool prices from [Elering](https://dashboard.elering.ee/). Quarter-hour prices are averaged per hour, then multiplied by hourly energy using this tariff:
+Electricity costs and production compensation use the EE Nord Pool prices from [Elering](https://dashboard.elering.ee/). At quarter-hour resolution, each 15-minute interval is priced at its own 15-minute spot price before summing into the hourly statistic; at hourly resolution (and when rebuilding from stored hourly energy), quarter-hour prices are averaged per hour:
 
 ```text
 EUR/kWh = spot × (1 + VAT / 100) + margin
 ```
 
-Set VAT and margin in the integration options. The integration defaults to **22% VAT** and **0 EUR/kWh margin**; Estonia's [standard VAT rate is 24% from 1 July 2025](https://www.emta.ee/en/admin/content/handbook_article/39). Check these settings against your contract. One tariff applies to consumption, production and all imported history. Changing it rebuilds the configured window's costs.
+Set consumption and production VAT and margins in the integration options. Defaults are **24% VAT** and **0 EUR/kWh margin** (VAT-inclusive) for consumption, and **0% VAT** and **0 EUR/kWh margin** for production/export compensation. Check these settings against your contract. Changing any tariff option rebuilds the configured window's costs.
 
-These EUR estimates exclude network fees, levies and time-dependent tariffs, and approximate quarter-hour pricing. Use the dashboard's own price configuration if needed.
+These EUR estimates exclude network fees, levies and time-dependent tariffs. Use the dashboard's own price configuration if needed.
 
 ## Entities
 
@@ -47,12 +47,12 @@ Each meter gets:
 
 - Consumption totals for today, yesterday, month to date and the previous month.
 - Cumulative consumption since setup or the last reset, and a reset button.
-- Matching production sensors and a reset button, disabled by default.
-- A latest-interval timestamp and a data-fresh binary sensor (on when the newest cached interval is less than 30 hours old).
+- For electricity meters: matching EUR cost summary sensors (today, yesterday, month to date, previous month), plus matching production, compensation, and reset entities (disabled by default).
+- A latest-interval timestamp and a data-fresh binary sensor (on when the newest settled cached interval is less than 30 hours old).
 
 Periods follow Home Assistant's time zone. Find entity IDs under **Settings → Devices & services → Estfeed**; names vary with the installation, meter and language.
 
-Cumulative baselines survive restarts. Totals use a 62-day cache plus saved contributions from older intervals. Outages longer than 62 days can leave gaps in the cumulative sensor. Moving a reset timestamp only recounts cached intervals and clears saved older contributions.
+Cumulative baselines survive restarts. Totals use a 64-day cache plus saved contributions from older intervals. Outages longer than 64 days can leave gaps in the cumulative sensor. Moving a reset timestamp only recounts cached intervals and clears saved older contributions.
 
 ## Actions
 

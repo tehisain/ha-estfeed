@@ -62,9 +62,15 @@ async def test_user_step_happy_path(hass):
     assert result["type"] == FlowResultType.FORM
     assert result["step_id"] == "user"
 
-    with patch(
-        "custom_components.estfeed.config_flow.EstfeedClient.list_metering_points",
-        new=AsyncMock(return_value=[_meter()]),
+    with (
+        patch(
+            "custom_components.estfeed.config_flow.EstfeedClient.list_metering_points",
+            new=AsyncMock(return_value=[_meter()]),
+        ),
+        patch(
+            "custom_components.estfeed.async_setup_entry",
+            new=AsyncMock(return_value=True),
+        ),
     ):
         result2 = await hass.config_entries.flow.async_configure(
             result["flow_id"],
@@ -190,9 +196,15 @@ async def test_reauth_flow_replaces_credentials(hass):
     assert result["type"] == FlowResultType.FORM
     assert result["step_id"] == "reauth_confirm"
 
-    with patch(
-        "custom_components.estfeed.config_flow.EstfeedClient.list_metering_points",
-        new=AsyncMock(return_value=[_meter()]),
+    with (
+        patch(
+            "custom_components.estfeed.config_flow.EstfeedClient.list_metering_points",
+            new=AsyncMock(return_value=[_meter()]),
+        ),
+        patch(
+            "custom_components.estfeed.async_setup_entry",
+            new=AsyncMock(return_value=True),
+        ),
     ):
         result2 = await hass.config_entries.flow.async_configure(
             result["flow_id"],
@@ -203,6 +215,7 @@ async def test_reauth_flow_replaces_credentials(hass):
     assert result2["reason"] == "reauth_successful"
     assert entry.data[CONF_CLIENT_ID] == "new"
     assert entry.data[CONF_CLIENT_SECRET] == "new"
+    assert entry.unique_id == "new"
 
 
 @pytest.mark.asyncio

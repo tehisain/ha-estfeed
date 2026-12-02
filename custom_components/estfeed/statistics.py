@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime
-from typing import Any
+from datetime import UTC, datetime
+from typing import Any, cast
 
 from homeassistant.components.recorder.models import StatisticData, StatisticMetaData
 from homeassistant.components.recorder.statistics import async_add_external_statistics
+from homeassistant.const import UnitOfEnergy, UnitOfVolume
 from homeassistant.core import HomeAssistant
 
 from .api import AccountingInterval, interval_value
@@ -31,9 +32,9 @@ except ImportError:
 # versions ignore the key; declaring it now silences the deprecation warning
 # and keeps statistics working past the cutover. Values match the converter
 # UNIT_CLASS attributes in homeassistant.util.unit_conversion.
-_UNIT_CLASS_BY_UNIT = {
-    "kWh": "energy",
-    "m³": "volume",
+_UNIT_CLASS_BY_UNIT: dict[str, str] = {
+    UnitOfEnergy.KILO_WATT_HOUR: "energy",
+    UnitOfVolume.CUBIC_METERS: "volume",
 }
 
 # Public alias kept for backwards compatibility with callers / tests that import
@@ -50,7 +51,7 @@ def eic_suffix(eic: str) -> str:
     return "".join(ch for ch in eic if ch.isalnum()).lower()[-4:]
 
 
-def build_statistic_id(slug: str, kind: Kind, suffix: str, *, multi_meter: bool) -> str:
+def build_statistic_id(slug: str, kind: Kind, suffix: str, *, multi_meter: bool = False) -> str:
     """Construct a deterministic statistic_id for a (slug, kind, eic) combination."""
     # multi_meter is currently informational; the suffix is always included to keep
     # statistic_ids stable if the user later adds a second meter to the same entry.
@@ -78,7 +79,7 @@ def compute_statistic_rows(
         value = interval_value(ival, kind)
         if value is None:
             continue
-        bucket = ival.period_start.replace(minute=0, second=0, microsecond=0)
+        bucket = ival.period_start.astimezone(UTC).replace(minute=0, second=0, microsecond=0)
         hourly[bucket] = hourly.get(bucket, 0.0) + float(value)
 
     rows: list[StatisticData] = []
@@ -99,6 +100,29 @@ class StatisticStream:
     kind: Kind
 
 
+def _build_metadata(
+    statistic_id: str,
+    name: str,
+    unit: str,
+    unit_class: str | None,
+) -> StatisticMetaData:
+    """Build StatisticMetaData compatible with HA 2024.12 through 2026.11+."""
+    metadata: dict[str, Any] = {
+        "source": DOMAIN,
+        "statistic_id": statistic_id,
+        "name": name,
+        "unit_of_measurement": unit,
+        "has_sum": True,
+        "unit_class": unit_class,
+    }
+    if _MEAN_TYPE_NONE is not None:
+        # Required from HA 2026.11; replaces deprecated has_mean.
+        metadata["mean_type"] = _MEAN_TYPE_NONE
+    else:
+        metadata["has_mean"] = False
+    return cast(StatisticMetaData, metadata)
+
+
 async def async_write_meter_statistics(
     hass: HomeAssistant,
     stream: StatisticStream,
@@ -116,22 +140,12 @@ async def async_write_meter_statistics(
     rows = compute_statistic_rows(intervals, stream.kind, prior_sum=prior_sum)
     if not rows:
         return prior_sum
-    metadata: StatisticMetaData = {
-        "source": DOMAIN,
-        "statistic_id": stream.statistic_id,
-        "name": stream.name,
-        "unit_of_measurement": stream.unit,
-        "has_sum": True,
-        "has_mean": False,
-    }
-    if _MEAN_TYPE_NONE is not None:
-        # Required from HA 2026.11; absent on older HA versions where the
-        # enum doesn't exist (the metadata key is ignored there).
-        metadata["mean_type"] = _MEAN_TYPE_NONE  # type: ignore[typeddict-unknown-key]
-    unit_class = _UNIT_CLASS_BY_UNIT.get(stream.unit)
-    if unit_class is not None:
-        # Required from HA 2026.11; older HA versions ignore unknown keys.
-        metadata["unit_class"] = unit_class  # type: ignore[typeddict-unknown-key]
+    metadata = _build_metadata(
+        statistic_id=stream.statistic_id,
+        name=stream.name,
+        unit=stream.unit,
+        unit_class=_UNIT_CLASS_BY_UNIT.get(stream.unit),
+    )
     # async_add_external_statistics is a synchronous @callback in this HA version
     # (inspect.iscoroutinefunction returned False); no await needed.
     async_add_external_statistics(hass, metadata, rows)
@@ -158,17 +172,13 @@ def _publish_cost_rows(
     """Publish prebuilt cost rows and return the new running cumulative sum."""
     if not rows:
         return prior_sum
-    metadata: StatisticMetaData = {
-        "source": DOMAIN,
-        "statistic_id": stream.statistic_id,
-        "name": stream.name,
-        "unit_of_measurement": stream.unit,
-        "has_sum": True,
-        "has_mean": False,
-    }
-    if _MEAN_TYPE_NONE is not None:
-        metadata["mean_type"] = _MEAN_TYPE_NONE  # type: ignore[typeddict-unknown-key]
-    # No unit_class — unit_class is for energy/volume/mass conversion, not currencies.
+    # Currencies have no unit converter; HA 2026.11+ requires unit_class=None.
+    metadata = _build_metadata(
+        statistic_id=stream.statistic_id,
+        name=stream.name,
+        unit=stream.unit,
+        unit_class=None,
+    )
     async_add_external_statistics(hass, metadata, rows)
     last_sum = rows[-1].get("sum")
     return float(last_sum) if last_sum is not None else prior_sum
@@ -181,6 +191,8 @@ async def async_write_cost_statistics(
     prices: dict[datetime, float],
     tariff: Callable[[float], float],
     prior_sum: float,
+    *,
+    quarter_prices: dict[datetime, float] | None = None,
 ) -> float:
     """Compute cost rows from raw intervals for one meter+kind and publish them.
 
@@ -190,7 +202,14 @@ async def async_write_cost_statistics(
     were produced). Caller chains the return value as the next chunk's
     ``prior_sum`` to avoid a read-after-write hazard against HA's recorder.
     """
-    rows = compute_cost_rows(intervals, stream.kind, prices, tariff, prior_sum=prior_sum)
+    rows = compute_cost_rows(
+        intervals,
+        stream.kind,
+        prices,
+        tariff,
+        prior_sum=prior_sum,
+        quarter_prices=quarter_prices,
+    )
     return _publish_cost_rows(hass, stream, rows, prior_sum)
 
 
@@ -201,6 +220,8 @@ async def async_write_cost_statistics_from_hourly(
     prices: dict[datetime, float],
     tariff: Callable[[float], float],
     prior_sum: float,
+    *,
+    existing_hours: set[datetime] | None = None,
 ) -> float:
     """Publish cost rows derived from a per-hour energy map.
 
@@ -209,5 +230,11 @@ async def async_write_cost_statistics_from_hourly(
     exactly consistent with the consumption/production the user already sees,
     even when Estfeed revises recent intervals between fetches.
     """
-    rows = compute_cost_rows_from_hourly(hourly_energy, prices, tariff, prior_sum=prior_sum)
+    rows = compute_cost_rows_from_hourly(
+        hourly_energy,
+        prices,
+        tariff,
+        prior_sum=prior_sum,
+        existing_hours=existing_hours,
+    )
     return _publish_cost_rows(hass, stream, rows, prior_sum)

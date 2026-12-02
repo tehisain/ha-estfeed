@@ -403,3 +403,64 @@ async def test_malformed_meter_response_raises_api_error(client, endpoint, respo
                 await client.list_metering_points(start, end)
             else:
                 await client.get_metering_data(start, end, Resolution.HOUR)
+
+
+async def test_cached_token_401_retries_once_with_fresh_token(client, monkeypatch):
+    """If a cached token is invalidated early (401), clear cache and retry once (#21)."""
+
+    async def fake_sleep(_):
+        return
+
+    monkeypatch.setattr("asyncio.sleep", fake_sleep)
+
+    with aioresponses() as mocked:
+        mocked.post(KEYCLOAK_TOKEN_URL, payload={"access_token": "tok-old", "expires_in": 300})
+        mocked.get("https://estfeed.elering.ee/api/public/v1/x", payload={"ok": 1})
+        assert await client._request_json("GET", "/api/public/v1/x") == {"ok": 1}
+
+        # Next call uses cached tok-old → 401 → invalidates, fetches tok-new, succeeds.
+        mocked.get("https://estfeed.elering.ee/api/public/v1/x", status=401, payload={})
+        mocked.post(KEYCLOAK_TOKEN_URL, payload={"access_token": "tok-new", "expires_in": 300})
+        mocked.get("https://estfeed.elering.ee/api/public/v1/x", payload={"ok": 2})
+        assert await client._request_json("GET", "/api/public/v1/x") == {"ok": 2}
+
+
+async def test_list_metering_points_skips_unknown_commodity_type(client):
+    """Unknown commodityType entries are skipped instead of crashing setup (#21)."""
+    with aioresponses() as mocked:
+        mocked.post(KEYCLOAK_TOKEN_URL, payload={"access_token": "t", "expires_in": 300})
+        mocked.get(
+            re.compile(r"^https://estfeed\.elering\.ee/api/public/v1/metering-point-eics\?"),
+            payload=[
+                {
+                    "eic": "38ZEE-00720089-N",
+                    "commodityType": "ELECTRICITY",
+                    "periods": [{"from": "2020-01-01T00:00:00Z"}],
+                },
+                {
+                    "eic": "38ZEE-99999999-H",
+                    "commodityType": "DISTRICT_HEATING",
+                    "periods": [{"from": "2020-01-01T00:00:00Z"}],
+                },
+            ],
+        )
+        points = await client.list_metering_points(
+            datetime(2026, 4, 1, tzinfo=UTC), datetime(2026, 4, 2, tzinfo=UTC)
+        )
+    assert len(points) == 1
+    assert points[0].eic == "38ZEE-00720089-N"
+
+
+async def test_long_error_payload_is_truncated(client):
+    with aioresponses() as mocked:
+        mocked.post(KEYCLOAK_TOKEN_URL, payload={"access_token": "t", "expires_in": 300})
+        mocked.get(
+            "https://estfeed.elering.ee/api/public/v1/x",
+            status=502,
+            body="X" * 2000,
+            content_type="text/html",
+        )
+        with pytest.raises(EstfeedAPIError) as exc_info:
+            await client._request_json("GET", "/api/public/v1/x")
+    assert len(str(exc_info.value)) < 600
+    assert str(exc_info.value).endswith("...")

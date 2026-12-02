@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from homeassistant.components.recorder.models import StatisticData
@@ -40,20 +40,45 @@ def compute_cost_rows(
     prices: dict[datetime, float],
     tariff: Callable[[float], float],
     prior_sum: float,
+    *,
+    quarter_prices: dict[datetime, float] | None = None,
 ) -> list[StatisticData]:
-    """Build cumulative-sum cost rows from raw intervals and an hourly price map.
+    """Build cumulative-sum cost rows from raw intervals and a price map.
 
-    Buckets intervals into hours (matching ``statistics.compute_statistic_rows``),
-    multiplies each hour's summed kWh by ``tariff(prices[hour])``, and produces a
-    running cumulative-sum series in EUR. Skips hours where the price is missing
-    (NPS gap or future hour). Rounds to 4 decimal places (€0.0001).
+    When ``quarter_prices`` contains an exact match for a sub-hourly interval's
+    ``period_start``, each interval is priced at its own 15-minute spot price
+    and summed into its top-of-hour UTC bucket. Otherwise, intervals are summed
+    into hourly buckets and multiplied by ``tariff(prices[hour])``. Skips hours
+    where the price is missing. Rounds output to 4 decimal places (€0.0001).
     """
+    if quarter_prices:
+        hourly_cost: dict[datetime, float] = {}
+        for ival in intervals:
+            value = interval_value(ival, kind)
+            if value is None:
+                continue
+            utc_start = ival.period_start.astimezone(UTC).replace(second=0, microsecond=0)
+            bucket = utc_start.replace(minute=0)
+            price = quarter_prices.get(utc_start)
+            if price is None:
+                price = prices.get(bucket)
+            if price is None:
+                continue
+            hourly_cost[bucket] = hourly_cost.get(bucket, 0.0) + float(value) * tariff(price)
+        rows: list[StatisticData] = []
+        running = prior_sum
+        for start in sorted(hourly_cost):
+            running += hourly_cost[start]
+            rounded = round(running, 4)
+            rows.append({"start": start, "state": rounded, "sum": rounded})
+        return rows
+
     hourly: dict[Any, float] = {}
     for ival in intervals:
         value = interval_value(ival, kind)
         if value is None:
             continue
-        bucket = ival.period_start.replace(minute=0, second=0, microsecond=0)
+        bucket = ival.period_start.astimezone(UTC).replace(minute=0, second=0, microsecond=0)
         hourly[bucket] = hourly.get(bucket, 0.0) + float(value)
 
     return compute_cost_rows_from_hourly(hourly, prices, tariff, prior_sum)
@@ -64,25 +89,32 @@ def compute_cost_rows_from_hourly(
     prices: dict[datetime, float],
     tariff: Callable[[float], float],
     prior_sum: float,
+    *,
+    existing_hours: set[datetime] | None = None,
 ) -> list[StatisticData]:
     """Build cumulative-sum cost rows from a per-hour energy map.
 
     ``hourly_energy`` maps top-of-hour UTC to the kWh consumed/produced that
     hour. Each hour's energy is multiplied by ``tariff(prices[hour])`` and
     accumulated into a running EUR series. Hours with no matching price (NPS
-    gap or future hour) are skipped. Rounds to 4 decimals (€0.0001).
-
-    Deriving cost from stored hourly energy (rather than re-fetched API
-    intervals) keeps the cost statistic exactly consistent with the published
-    consumption/production statistics it is meant to price.
+    gap or future hour) are skipped unless they appear in ``existing_hours``
+    (in which case a zero-delta row is emitted so stale pre-rebuild rows do
+    not remain in the recorder with outdated cumulative sums). Rounds output
+    to 4 decimals (€0.0001) while keeping full float precision in the running
+    accumulator to avoid cumulative rounding drift.
     """
     rows: list[StatisticData] = []
     running = prior_sum
-    for start in sorted(hourly_energy):
+    all_hours = sorted(hourly_energy.keys() | (existing_hours or set()))
+    for start in all_hours:
+        energy = hourly_energy.get(start)
         price = prices.get(start)
-        if price is None:
+        if energy is None or price is None:
+            if existing_hours and start in existing_hours:
+                rounded = round(running, 4)
+                rows.append({"start": start, "state": rounded, "sum": rounded})
             continue
-        cost = round(hourly_energy[start] * tariff(price), 4)
-        running = round(running + cost, 4)
-        rows.append({"start": start, "state": running, "sum": running})
+        running += energy * tariff(price)
+        rounded = round(running, 4)
+        rows.append({"start": start, "state": rounded, "sum": rounded})
     return rows

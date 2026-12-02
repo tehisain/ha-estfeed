@@ -14,6 +14,7 @@ from homeassistant.config_entries import (
 )
 from homeassistant.core import callback
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.selector import TextSelector, TextSelectorConfig, TextSelectorType
 
 from .api import EstfeedAuthError, EstfeedClient, EstfeedError
 from .const import (
@@ -22,11 +23,15 @@ from .const import (
     CONF_CLIENT_SECRET,
     CONF_FRIENDLY_NAME,
     CONF_MARGIN_EUR_PER_KWH,
+    CONF_PRODUCTION_MARGIN_EUR_PER_KWH,
+    CONF_PRODUCTION_VAT_PERCENT,
     CONF_RESOLUTION,
     CONF_VAT_PERCENT,
     DEFAULT_BACKFILL_MONTHS,
     DEFAULT_FRIENDLY_NAME,
     DEFAULT_MARGIN_EUR_PER_KWH,
+    DEFAULT_PRODUCTION_MARGIN_EUR_PER_KWH,
+    DEFAULT_PRODUCTION_VAT_PERCENT,
     DEFAULT_VAT_PERCENT,
     DOMAIN,
     MAX_BACKFILL_MONTHS,
@@ -35,10 +40,12 @@ from .const import (
 )
 from .utils import slugify
 
+_PASSWORD_SELECTOR = TextSelector(TextSelectorConfig(type=TextSelectorType.PASSWORD))
+
 _USER_SCHEMA = vol.Schema(
     {
         vol.Required(CONF_CLIENT_ID): str,
-        vol.Required(CONF_CLIENT_SECRET): str,
+        vol.Required(CONF_CLIENT_SECRET): _PASSWORD_SELECTOR,
         vol.Required(CONF_FRIENDLY_NAME, default=DEFAULT_FRIENDLY_NAME): str,
     }
 )
@@ -105,6 +112,12 @@ class EstfeedConfigFlow(ConfigFlow, domain=DOMAIN):
             except EstfeedError:
                 errors["base"] = "cannot_connect"
             else:
+                new_client_id = full[CONF_CLIENT_ID]
+                if new_client_id != entry.unique_id:
+                    for other in self.hass.config_entries.async_entries(DOMAIN):
+                        if other.entry_id != entry.entry_id and other.unique_id == new_client_id:
+                            return self.async_abort(reason="already_configured")
+                    self.hass.config_entries.async_update_entry(entry, unique_id=new_client_id)
                 return self.async_update_reload_and_abort(
                     entry, data=full, reason="reauth_successful"
                 )
@@ -112,7 +125,7 @@ class EstfeedConfigFlow(ConfigFlow, domain=DOMAIN):
         schema = vol.Schema(
             {
                 vol.Required(CONF_CLIENT_ID, default=entry.data.get(CONF_CLIENT_ID, "")): str,
-                vol.Required(CONF_CLIENT_SECRET): str,
+                vol.Required(CONF_CLIENT_SECRET): _PASSWORD_SELECTOR,
             }
         )
         return self.async_show_form(step_id="reauth_confirm", data_schema=schema, errors=errors)
@@ -163,6 +176,19 @@ class EstfeedOptionsFlow(OptionsFlow):
                 vol.Required(
                     CONF_MARGIN_EUR_PER_KWH,
                     default=current.get(CONF_MARGIN_EUR_PER_KWH, DEFAULT_MARGIN_EUR_PER_KWH),
+                ): vol.All(vol.Coerce(float), vol.Range(min=-1.0, max=1.0)),
+                vol.Required(
+                    CONF_PRODUCTION_VAT_PERCENT,
+                    default=current.get(
+                        CONF_PRODUCTION_VAT_PERCENT, DEFAULT_PRODUCTION_VAT_PERCENT
+                    ),
+                ): vol.All(vol.Coerce(float), vol.Range(min=0.0, max=100.0)),
+                vol.Required(
+                    CONF_PRODUCTION_MARGIN_EUR_PER_KWH,
+                    default=current.get(
+                        CONF_PRODUCTION_MARGIN_EUR_PER_KWH,
+                        DEFAULT_PRODUCTION_MARGIN_EUR_PER_KWH,
+                    ),
                 ): vol.All(vol.Coerce(float), vol.Range(min=-1.0, max=1.0)),
             }
         )

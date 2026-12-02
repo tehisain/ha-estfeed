@@ -24,7 +24,8 @@
       "slug_in_use": "Teine Estfeedi kirje kasutab juba seda nime"
     },
     "abort": {
-      "already_configured": "See API võti on juba seadistatud"
+      "already_configured": "See API võti on juba seadistatud",
+      "reauth_successful": "Uuesti autentimine õnnestus"
     }
   },
   "options": {
@@ -34,8 +35,10 @@
         "data": {
           "resolution": "Andmete täpsus",
           "backfill_months": "Ajalooliste andmete aken (kuud)",
-          "vat_percent": "Käibemaks (%)",
-          "margin_eur_per_kwh": "Marginaal (EUR/kWh, võib olla negatiivne)"
+          "vat_percent": "Tarbimise käibemaks (%)",
+          "margin_eur_per_kwh": "Tarbimise marginaal koos KM-ga (EUR/kWh, võib olla negatiivne)",
+          "production_vat_percent": "Tootmise/müügi käibemaks (%)",
+          "production_margin_eur_per_kwh": "Tootmise/müügi marginaal (EUR/kWh, võib olla negatiivne)"
         }
       }
     }
@@ -52,6 +55,14 @@
       "production_previous_month": { "name": "Eelmise kuu tootmine" },
       "consumption_cumulative": { "name": "Kumulatiivne tarbimine" },
       "production_cumulative": { "name": "Kumulatiivne tootmine" },
+      "cost_today": { "name": "Tänane kulu" },
+      "cost_yesterday": { "name": "Eilne kulu" },
+      "cost_month_to_date": { "name": "Kulu sel kuul" },
+      "cost_previous_month": { "name": "Eelmise kuu kulu" },
+      "compensation_today": { "name": "Tänane tulu" },
+      "compensation_yesterday": { "name": "Eilne tulu" },
+      "compensation_month_to_date": { "name": "Tulu sel kuul" },
+      "compensation_previous_month": { "name": "Eelmise kuu tulu" },
       "latest_interval": { "name": "Viimane intervall" }
     },
     "binary_sensor": {

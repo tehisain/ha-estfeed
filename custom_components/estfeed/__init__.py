@@ -27,6 +27,9 @@ from .const import (
     CONF_CLIENT_SECRET,
     CONF_FRIENDLY_NAME,
     CONF_MARGIN_EUR_PER_KWH,
+    CONF_PRODUCTION_MARGIN_EUR_PER_KWH,
+    CONF_PRODUCTION_VAT_PERCENT,
+    CONF_RESOLUTION,
     CONF_VAT_PERCENT,
     DOMAIN,
     MAX_BACKFILL_MONTHS,
@@ -93,49 +96,63 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     coordinator.attach_store(Store(hass, STORAGE_VERSION, f"{DOMAIN}.{entry.entry_id}.baselines"))
     await coordinator.async_load_baselines()
 
-    needs_backfill = True
+    meters_needing_backfill = []
+    needs_cost_backfill = False
     recorder = get_instance(hass)
     for meter in meters:
+        energy_has_stats: dict[str, bool] = {}
         for stream in coordinator.streams_for(meter):
             existing = await recorder.async_add_executor_job(
                 get_last_statistics, hass, 1, stream.statistic_id, True, {"sum"}
             )
-            if existing.get(stream.statistic_id):
-                needs_backfill = False
-                break
-        if not needs_backfill:
-            break
-
-    needs_cost_backfill = False
-    for meter in meters:
+            energy_has_stats[stream.kind.value] = bool(existing.get(stream.statistic_id))
+        if not any(energy_has_stats.values()):
+            meters_needing_backfill.append(meter)
+            continue
         if meter.commodity_type != CommodityType.ELECTRICITY:
             continue
         for cstream in coordinator.cost_streams_for(meter):
+            # Only backfill a cost stream when its corresponding energy stream
+            # actually has data — otherwise consume-only meters (no production
+            # rows) would trigger a full cost rebuild on every HA restart.
+            if not energy_has_stats.get(cstream.kind.value, False):
+                continue
             existing = await recorder.async_add_executor_job(
                 get_last_statistics, hass, 1, cstream.statistic_id, True, {"sum"}
             )
             if not existing.get(cstream.statistic_id):
                 needs_cost_backfill = True
                 break
-        if needs_cost_backfill:
-            break
 
+    all_need_backfill = bool(meters) and len(meters_needing_backfill) == len(meters)
+    if all_need_backfill:
+        # Skip the redundant 30-day write during first refresh; the background
+        # initial backfill will fetch and publish the full configured window.
+        coordinator._defer_first_refresh = True
+
+    entry.runtime_data = coordinator
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
     await coordinator.async_config_entry_first_refresh()
 
-    if needs_backfill:
-        hass.async_create_background_task(
-            coordinator.async_initial_backfill(), name=f"{DOMAIN}_initial_backfill"
+    if all_need_backfill:
+        entry.async_create_background_task(
+            hass, coordinator.async_initial_backfill(), name=f"{DOMAIN}_initial_backfill"
         )
     else:
-        hass.async_create_background_task(
-            coordinator.async_warm_cache(), name=f"{DOMAIN}_warm_cache"
+        entry.async_create_background_task(
+            hass, coordinator.async_warm_cache(), name=f"{DOMAIN}_warm_cache"
         )
+        if meters_needing_backfill:
+            entry.async_create_background_task(
+                hass,
+                coordinator.async_initial_backfill(meters=meters_needing_backfill),
+                name=f"{DOMAIN}_initial_backfill",
+            )
         if needs_cost_backfill:
             # Energy stats already exist; only cost is missing — fill cost
             # without rewriting the (correct) energy series.
-            hass.async_create_background_task(
-                coordinator.async_rebuild_cost(), name=f"{DOMAIN}_cost_initial_fill"
+            entry.async_create_background_task(
+                hass, coordinator.async_rebuild_cost(), name=f"{DOMAIN}_cost_initial_fill"
             )
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
@@ -159,11 +176,22 @@ async def _async_options_updated(hass: HomeAssistant, entry: ConfigEntry) -> Non
     new_options = {**entry.data, **entry.options}
     coordinator.options = new_options
 
-    if old_options.get(CONF_VAT_PERCENT) != new_options.get(CONF_VAT_PERCENT) or old_options.get(
-        CONF_MARGIN_EUR_PER_KWH
-    ) != new_options.get(CONF_MARGIN_EUR_PER_KWH):
-        hass.async_create_background_task(
-            coordinator.async_rebuild_cost(), name=f"{DOMAIN}_cost_rebuild"
+    if old_options.get(CONF_RESOLUTION) != new_options.get(CONF_RESOLUTION):
+        entry.async_create_background_task(
+            hass, coordinator.async_reset_cache_and_warm(), name=f"{DOMAIN}_resolution_rewarm"
+        )
+
+    if any(
+        old_options.get(key) != new_options.get(key)
+        for key in (
+            CONF_VAT_PERCENT,
+            CONF_MARGIN_EUR_PER_KWH,
+            CONF_PRODUCTION_VAT_PERCENT,
+            CONF_PRODUCTION_MARGIN_EUR_PER_KWH,
+        )
+    ):
+        entry.async_create_background_task(
+            hass, coordinator.async_rebuild_cost(), name=f"{DOMAIN}_cost_rebuild"
         )
 
 
@@ -186,10 +214,16 @@ def _async_register_services(hass: HomeAssistant) -> None:
         entry_id = call.data.get("entry_id")
         targets = _service_targets(hass, entry_id)
         for coord in targets:
-            # Pass months explicitly instead of mutating coord.options —
-            # an in-memory override would be silently reverted the next
-            # time the options flow saves.
-            await coord.async_initial_backfill(months=months)
+            # Run as a background task so multi-minute backfills do not block
+            # or time out Developer Tools / automations. Tie to the config
+            # entry lifecycle when available.
+            coro = coord.async_initial_backfill(months=months)
+            if isinstance(coord.config_entry, ConfigEntry):
+                coord.config_entry.async_create_background_task(
+                    hass, coro, name=f"{DOMAIN}_backfill_history"
+                )
+            else:
+                hass.async_create_background_task(coro, name=f"{DOMAIN}_backfill_history")
 
     hass.services.async_register(DOMAIN, SERVICE_BACKFILL, _handle, schema=SERVICE_BACKFILL_SCHEMA)
 
